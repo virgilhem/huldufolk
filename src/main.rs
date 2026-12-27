@@ -13,6 +13,7 @@ use std::str::FromStr;
 
 use libc::{PR_SET_NO_NEW_PRIVS, PR_SET_SECUREBITS, c_ulong};
 const SECBIT_NOROOT: c_ulong = 0x01;
+const SECBIT_NOROOT_LOCKED: c_ulong = 0x02;
 const DEFAULT_CONFIG_PATH: Option<&'static str> = option_env!("DEFAULT_CONFIG_PATH");
 
 macro_rules! fail {
@@ -129,7 +130,7 @@ fn sanitize_fds(preserve_stderr: bool) {
     };
 
     unsafe {
-        // Sanitize standards streams (0, 1 2) -> /dev/null
+        // Sanitize standards streams (0, 1, 2) -> /dev/null
         fail_if(libc::dup2(nfd, libc::STDIN_FILENO) < 0);
         fail_if(libc::dup2(nfd, libc::STDOUT_FILENO) < 0);
         if !preserve_stderr {
@@ -153,29 +154,39 @@ fn log_to_kmsg() {
 
 // Refactoring: Isolate privilege restriction (caps, NNP) into a dedidcated function.
 fn priv_restrict(caps_to_apply: &HashSet<Capability>) {
-    // 1. Disable "Magic Root" behavior.
-    // Instruct kernel NOT to automatically grant full capabilities during execve.
-    unsafe {
-        if libc::prctl(PR_SET_SECUREBITS, SECBIT_NOROOT, 0, 0, 0) < 0 {
-            fail!("couln't set securebits");
+    // 1. Drop unneeded capabilities from the Bounding set first (needs CAP_SETPCAP).
+    // Even if kernel.usermodehelper.bset defines a global ceiling, we restrict the
+    // set per helper as defense in depth against privilege expansion.
+    for cap in caps::all() {
+        if !caps_to_apply.contains(&cap) {
+            let _ = caps::drop(None, CapSet::Bounding, cap);
         }
     }
 
-    // 2. Drop all capabilities from Effective, Inheritable and Permitted sets,
+    // 2. Disable "Magic Root" behavior.
+    // Instruct kernel NOT to automatically grant full capabilities during execve.
+    let secbits = SECBIT_NOROOT | SECBIT_NOROOT_LOCKED;
+    unsafe {
+        if libc::prctl(PR_SET_SECUREBITS, secbits, 0, 0, 0) < 0 {
+            fail!("couldn't set securebits");
+        }
+    }
+
+    // 3. Drop all capabilities from Effective, Inheritable and Permitted sets,
     // except the ones explicitly allowed in configuration.
     for set in [CapSet::Effective, CapSet::Inheritable, CapSet::Permitted] {
         caps::set(None, set, caps_to_apply)
             .unwrap_or_else(|e| fail!("couldn't apply caps to {:?}: {}", set, e));
     }
 
-    // 3. Add allowed capabilities to the Ambient set so they persist across execve.
+    // 4. Add allowed capabilities to the Ambient set so they persist across execve.
     for cap in caps_to_apply {
         caps::raise(None, CapSet::Ambient, *cap)
             .unwrap_or_else(|e| fail!("couldn't set ambient cap {:?}: {}", cap, e));
     }
 
-    // 4. Security Hardening: Set the NNP (No New Privileges) bit.
-    // NNP complements SECBIT_NOROOT by ensuring privileges cannot be re-acquired
+    // 5. Security Hardening: Set the NNP (No New Privileges) bit.
+    // NNP complements the secure bits by ensuring privileges cannot be re-acquired
     // after execve (e.g., through setuid/setgid bit or file capabilities).
     unsafe {
         if libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
@@ -186,8 +197,8 @@ fn priv_restrict(caps_to_apply: &HashSet<Capability>) {
 
 fn main() {
     // Debug logic: Logs are sent to kmsg by default (production).
-    // They are preserved on stderr only when HULDUFOLK_DEBUG is set, to allow output
-    // capture for manual debugging or integration testing.
+    // They are preserved on stderr only when HULDUFOLK_DEBUG is set,
+    // allowing output capture for manual debugging or integration testing.
     let debug_mode = std::env::var("HULDUFOLK_DEBUG").is_ok();
 
     sanitize_fds(debug_mode);
@@ -221,6 +232,7 @@ fn main() {
             CapSet::Inheritable,
             CapSet::Permitted,
             CapSet::Ambient,
+            CapSet::Bounding,
         ] {
             let c = caps::read(None, set).unwrap_or_default();
             let line = format!("{:?}: {:?}\n", set, c);
