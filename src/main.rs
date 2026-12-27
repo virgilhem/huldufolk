@@ -6,7 +6,6 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
-use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, exit};
 use std::str::FromStr;
@@ -19,6 +18,12 @@ const DEFAULT_CONFIG_PATH: Option<&'static str> = option_env!("DEFAULT_CONFIG_PA
 macro_rules! fail {
     ($($arg:tt)*) => ({
         let msg = format!("ERROR: {}\n", format_args!($($arg)*));
+        if std::env::var_os("HULDUFOLK_DEBUG").is_none() {
+            if let Ok(mut f) = fs::OpenOptions::new().write(true).open("/dev/kmsg") {
+                let _ = f.write_all(msg.as_bytes());
+                exit(1);
+            }
+        }
         let _ = std::io::stderr().write_all(msg.as_bytes());
         exit(1)
     })
@@ -142,17 +147,7 @@ fn sanitize_fds(preserve_stderr: bool) {
     }
 }
 
-// Logic change: Simplified to "best effort".
-// Removed 'eprintln' (since stderr is not yet connected) and 'CString' allocations.
-fn log_to_kmsg() {
-    if let Ok(f) = fs::OpenOptions::new().write(true).open("/dev/kmsg") {
-        unsafe {
-            libc::dup2(f.as_raw_fd(), libc::STDERR_FILENO);
-        }
-    }
-}
-
-// Refactoring: Isolate privilege restriction (caps, NNP) into a dedidcated function.
+// Refactoring: Isolate privilege restriction (caps, NNP) into a dedidacted function.
 fn priv_restrict(caps_to_apply: &HashSet<Capability>) {
     // 1. Drop unneeded capabilities from the Bounding set first (needs CAP_SETPCAP).
     // Even if kernel.usermodehelper.bset defines a global ceiling, we restrict the
@@ -199,12 +194,9 @@ fn main() {
     // Debug logic: Logs are sent to kmsg by default (production).
     // They are preserved on stderr only when HULDUFOLK_DEBUG is set,
     // allowing output capture for manual debugging or integration testing.
-    let debug_mode = std::env::var("HULDUFOLK_DEBUG").is_ok();
+    let debug_mode = std::env::var_os("HULDUFOLK_DEBUG").is_some();
 
     sanitize_fds(debug_mode);
-    if !debug_mode {
-        log_to_kmsg();
-    }
 
     let path = DEFAULT_CONFIG_PATH.unwrap_or("/etc/usermode-helper.conf");
     let config = Config::load(path);
