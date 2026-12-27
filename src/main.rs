@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
-use std::os::unix::io::{AsRawFd, IntoRawFd};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, exit};
 use std::str::FromStr;
@@ -119,10 +119,10 @@ where
 // Security Hardening: Enforce a deterministic FD state to prevent any
 // attacker-controlled descriptors from leaking into the target command.
 fn sanitize_fds(preserve_stderr: bool) {
-    let nfd = match fs::OpenOptions::new().read(true).write(true).open("/dev/null") {
-        Ok(f) => f.into_raw_fd(),
-        Err(_) => exit(2),
-    };
+    let nfd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR) };
+    if nfd < 0 {
+        exit(2);
+    }
     let fail_if = |failed: bool| {
         if failed {
             exit(3);
