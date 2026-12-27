@@ -1,5 +1,3 @@
-#![deny(warnings)]
-
 use caps::{CapSet, Capability};
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -14,6 +12,8 @@ use libc::{PR_SET_NO_NEW_PRIVS, PR_SET_SECUREBITS, c_ulong};
 const SECBIT_NOROOT: c_ulong = 0x01;
 const SECBIT_NOROOT_LOCKED: c_ulong = 0x02;
 const DEFAULT_CONFIG_PATH: Option<&'static str> = option_env!("DEFAULT_CONFIG_PATH");
+
+type Caps = HashSet<Capability>;
 
 macro_rules! fail {
     ($($arg:tt)*) => ({
@@ -30,24 +30,24 @@ macro_rules! fail {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Config {
     helpers: Vec<Helper>,
 }
 
 impl Config {
-    // Modernization & Refactoring: Encapsulated configuration loading and parsing.
     fn load(path: &str) -> Self {
         let raw = fs::read_to_string(path)
             .unwrap_or_else(|e| fail!("couldn't read config file {}: {}", path, e));
 
-        toml::from_str(&raw)
-            .unwrap_or_else(|e| fail!("couldn't parse config file {}: {}", path, e))
+        let cfg = toml::from_str(&raw);
+        cfg.unwrap_or_else(|e| fail!("couldn't parse config file {}: {}", path, e))
     }
 
     fn find_helper(&self, args: &[OsString]) -> &Helper {
         // Note: The kernel guarantees argv[0] exists for usermode helpers.
         // We panic/fail if it's missing.
-        let name = args.get(0).expect("program doesn't have a 0 arg?");
+        let name = args.first().unwrap_or_else(|| fail!("missing argv[0]"));
         self.helpers
             .iter()
             .find(|s| s.allowed(args))
@@ -56,17 +56,17 @@ impl Config {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Helper {
     path: String,
     argc: Option<usize>,
     #[serde(deserialize_with = "deserialize_caps", default)]
-    // Modernization: Use 'caps' crate (Hashet) instead of the old 'capabilities'.
-    capabilities: Option<HashSet<Capability>>,
+    capabilities: Option<Caps>,
 }
 
 impl Helper {
     fn allowed(&self, args: &[OsString]) -> bool {
-        if !args.get(0).map_or(false, |a| a == self.path.as_str()) {
+        if !args.first().is_some_and(|a| a == self.path.as_str()) {
             return false;
         }
         if let Some(argc) = self.argc {
@@ -78,8 +78,6 @@ impl Helper {
     }
 
     fn execute(&self, args: &[OsString]) {
-        // Modernization: Use std::process::Command instead of unsafe libc::execvp.
-        // We set up a minimal environment for the new process.
         let mut cmd = Command::new(&self.path);
 
         cmd.env_clear()
@@ -94,10 +92,9 @@ impl Helper {
     }
 }
 
-// Modernization: Migrating to the modern 'caps' crate logic.
 // The legacy libcap string format (e.g., "= cap_sys_module+eip") is still supported,
 // but flags are ignored to enforce a strict allowlist.
-fn deserialize_caps<'de, D>(deserializer: D) -> Result<Option<HashSet<Capability>>, D::Error>
+fn deserialize_caps<'de, D>(deserializer: D) -> Result<Option<Caps>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -112,7 +109,7 @@ where
         .split(|c: char| c.is_whitespace() || c == ',')
         .filter(|part| !part.is_empty())
         .map(|part| {
-            let name = part.split(|c| c == '+' || c == '-').next().unwrap_or(part);
+            let name = part.split(['+', '=']).next().unwrap_or(part);
             Capability::from_str(&name.to_uppercase())
                 .map_err(|_| serde::de::Error::custom(format!("bad caps {}", name)))
         })
@@ -121,8 +118,8 @@ where
     Ok(Some(caps))
 }
 
-// Security Hardening: Enforce a deterministic FD state to prevent any
-// attacker-controlled descriptors from leaking into the target command.
+// Enforce a deterministic FD state to prevent any attacker-controlled descriptors
+// from leaking into the target command.
 fn sanitize_fds(preserve_stderr: bool) {
     let nfd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR) };
     if nfd < 0 {
@@ -135,7 +132,7 @@ fn sanitize_fds(preserve_stderr: bool) {
     };
 
     unsafe {
-        // Sanitize standards streams (0, 1, 2) -> /dev/null
+        // Sanitize standard streams (0, 1, 2) -> /dev/null
         fail_if(libc::dup2(nfd, libc::STDIN_FILENO) < 0);
         fail_if(libc::dup2(nfd, libc::STDOUT_FILENO) < 0);
         if !preserve_stderr {
@@ -143,12 +140,18 @@ fn sanitize_fds(preserve_stderr: bool) {
         }
 
         // Close all others (3+).
-        fail_if(libc::syscall(libc::SYS_close_range, 3, !0u32, 0) < 0);
+        fail_if(
+            libc::syscall(
+                libc::SYS_close_range,
+                3 as c_ulong,
+                u32::MAX as c_ulong,
+                0 as c_ulong,
+            ) < 0,
+        );
     }
 }
 
-// Refactoring: Isolate privilege restriction (caps, NNP) into a dedidacted function.
-fn priv_restrict(caps_to_apply: &HashSet<Capability>) {
+fn priv_restrict(caps_to_apply: &Caps) {
     // 1. Drop unneeded capabilities from the Bounding set first (needs CAP_SETPCAP).
     // Even if kernel.usermodehelper.bset defines a global ceiling, we restrict the
     // set per helper as defense in depth against privilege expansion.
@@ -162,7 +165,14 @@ fn priv_restrict(caps_to_apply: &HashSet<Capability>) {
     // Instruct kernel NOT to automatically grant full capabilities during execve.
     let secbits = SECBIT_NOROOT | SECBIT_NOROOT_LOCKED;
     unsafe {
-        if libc::prctl(PR_SET_SECUREBITS, secbits, 0, 0, 0) < 0 {
+        if libc::prctl(
+            PR_SET_SECUREBITS,
+            secbits,
+            0 as c_ulong,
+            0 as c_ulong,
+            0 as c_ulong,
+        ) < 0
+        {
             fail!("couldn't set securebits");
         }
     }
@@ -180,20 +190,27 @@ fn priv_restrict(caps_to_apply: &HashSet<Capability>) {
             .unwrap_or_else(|e| fail!("couldn't set ambient cap {:?}: {}", cap, e));
     }
 
-    // 5. Security Hardening: Set the NNP (No New Privileges) bit.
+    // 5. Set the NNP (No New Privileges) bit.
     // NNP complements the secure bits by ensuring privileges cannot be re-acquired
     // after execve (e.g., through setuid/setgid bit or file capabilities).
     unsafe {
-        if libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
+        if libc::prctl(
+            PR_SET_NO_NEW_PRIVS,
+            1 as c_ulong,
+            0 as c_ulong,
+            0 as c_ulong,
+            0 as c_ulong,
+        ) < 0
+        {
             fail!("failed to set nnp");
         }
     }
 }
 
 fn main() {
-    // Debug logic: Logs are sent to kmsg by default (production).
-    // They are preserved on stderr only when HULDUFOLK_DEBUG is set,
-    // allowing output capture for manual debugging or integration testing.
+    // Logs are sent to kmsg by default (production).
+    // They are preserved on stderr only when HULDUFOLK_DEBUG is set, allowing
+    // output capture for manual debugging or integration testing.
     let debug_mode = std::env::var_os("HULDUFOLK_DEBUG").is_some();
 
     sanitize_fds(debug_mode);
@@ -209,7 +226,7 @@ fn main() {
         priv_restrict(caps);
     }
     /* ALTERNATIVE APPROACH ("Zero-Trust"):
-     * If no capabilties are defined (empty set), strip all privileges.
+     * If no capabilities are defined (empty set), strip all privileges.
      *
      *  let empty_caps = HashSet::new();
      *  let caps = helper.capabilities.as_ref().unwrap_or(&empty_caps);
